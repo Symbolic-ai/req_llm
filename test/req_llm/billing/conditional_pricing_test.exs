@@ -233,6 +233,56 @@ defmodule ReqLLM.ConditionalPricingTest do
     assert Enum.find(charge.line_items, &(&1.id == "token.cache_read")).rate == 0.001
   end
 
+  test "line items keep the inputs that priced them" do
+    model = %LLMDB.Model{
+      provider: :test,
+      id: "line-item-inputs",
+      pricing: %{
+        currency: "USD",
+        components: [
+          %{id: "token.input", kind: "token", rate: 2.0, per: 1_000_000},
+          %{
+            id: "token.cache_read",
+            kind: "token",
+            derives_from: "token.input",
+            multiplier: 0.5,
+            per: 1_000_000
+          },
+          %{id: "token.output", kind: "token", rate: 8.0, per: 1_000_000},
+          %{
+            id: "pricing.priority",
+            kind: "other",
+            applies_to: ["token.output"],
+            applies_when: %{service_tier: "priority"},
+            multiplier: 1.5
+          }
+        ]
+      }
+    }
+
+    usage = %{input_tokens: 1_000, output_tokens: 100, cached_tokens: 400}
+
+    assert {:ok, charge} = Billing.calculate(usage, model, %{service_tier: "priority"})
+
+    assert %{
+             "token.input" => %{meter: "input", unit: "token", count: 600} = input,
+             "token.output" => %{meter: "output", unit: "token", count: 100} = output,
+             "token.cache_read" => %{meter: "cache_read", unit: "token", count: 400} = cached
+           } = Map.new(charge.line_items, &{&1.id, &1})
+
+    assert length(charge.line_items) == 3
+    assert charge.model == %{provider: :test, id: "line-item-inputs"}
+
+    assert input.rate_inputs == %{rate: 2.0, per: 1_000_000, multipliers: []}
+    assert output.rate_inputs == %{rate: 8.0, per: 1_000_000, multipliers: [1.5]}
+    assert output.rate == 12.0
+    assert cached.rate_inputs == %{rate: 2.0, per: 1_000_000, multipliers: [0.5]}
+
+    for item <- charge.line_items do
+      assert item.pricing_context == %{service_tier: "priority", input_tokens: 1_000}
+    end
+  end
+
   test "mixed cache write durations are charged through disjoint groups" do
     model = ReqLLM.model!("anthropic:claude-fable-5-1")
 
