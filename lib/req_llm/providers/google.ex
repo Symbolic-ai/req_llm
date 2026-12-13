@@ -726,9 +726,53 @@ defmodule ReqLLM.Providers.Google do
       cached_tokens: cached,
       reasoning_tokens: reasoning
     }
+    |> put_google_cache_reported(usage_metadata)
   end
 
   defp google_usage_from_metadata(_usage_metadata), do: google_zero_usage()
+
+  # Google leaves a zero count out of its JSON, so whether the usage held
+  # cachedContentTokenCount is recorded beside the defaulted counter. An invalid
+  # value leaves the fact out. Google reports no cache write count.
+  defp put_google_cache_reported(usage, usage_metadata) do
+    case google_cache_read_reported(usage_metadata) do
+      nil -> usage
+      reported -> Map.put(usage, :usage_reported, %{cache_read: reported})
+    end
+  end
+
+  defp google_cache_read_reported(usage_metadata) when is_map(usage_metadata) do
+    cond do
+      not Map.has_key?(usage_metadata, "cachedContentTokenCount") -> false
+      google_metadata_count(usage_metadata, "cachedContentTokenCount") -> true
+      true -> nil
+    end
+  end
+
+  defp google_cache_read_reported(_usage_metadata), do: nil
+
+  # The OpenAI-format parser reads the converted usage, where a cache read Google
+  # left out and a zero one look alike. Carry the fact from Google's own usage.
+  defp put_google_cache_fact(%ReqLLM.Response{usage: usage} = response, body)
+       when is_map(usage) do
+    reported =
+      usage
+      |> Map.get(:usage_reported, %{})
+      |> Map.drop([:cache_read, :cache_write])
+
+    reported =
+      case google_cache_read_reported(google_usage_metadata(body)) do
+        nil -> reported
+        cache_read -> Map.put(reported, :cache_read, cache_read)
+      end
+
+    %{response | usage: Map.put(usage, :usage_reported, reported)}
+  end
+
+  defp put_google_cache_fact(response, _body), do: response
+
+  defp google_usage_metadata(%{"usageMetadata" => usage_metadata}), do: usage_metadata
+  defp google_usage_metadata(_body), do: nil
 
   defp google_metadata_count(usage_metadata, key) do
     case Map.get(usage_metadata, key) do
@@ -1704,7 +1748,11 @@ defmodule ReqLLM.Providers.Google do
             {:ok, response} =
               ReqLLM.Provider.Defaults.decode_response_body_openai_format(openai_format, model)
 
-            response_with_reasoning = attach_reasoning_details(response, reasoning_details)
+            response_with_reasoning =
+              response
+              |> put_google_cache_fact(body)
+              |> attach_reasoning_details(reasoning_details)
+
             tool_usage = google_tool_usage(body, model)
             image_usage = google_image_usage(body)
 
@@ -2146,6 +2194,8 @@ defmodule ReqLLM.Providers.Google do
     {:ok, response} =
       ReqLLM.Provider.Defaults.decode_response_body_openai_format(openai_format, model)
 
+    response = put_google_cache_fact(response, body)
+
     case ReqLLM.Response.unwrap_object(response, opts) do
       {:ok, object} -> %{response | object: object}
       {:error, _} -> response
@@ -2158,7 +2208,9 @@ defmodule ReqLLM.Providers.Google do
     {:ok, response} =
       ReqLLM.Provider.Defaults.decode_response_body_openai_format(openai_format, model)
 
-    attach_function_call_thought_signatures(response, body)
+    response
+    |> put_google_cache_fact(body)
+    |> attach_function_call_thought_signatures(body)
   end
 
   defp object_response_has_function_call?(body) do
